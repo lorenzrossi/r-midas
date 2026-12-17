@@ -17,6 +17,10 @@
 # =============================================================================
 
 import os
+# one BLAS thread per worker process (the parallelism is over specs, as
+# with R's mclapply); must be set before numpy is imported
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
 import time
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor

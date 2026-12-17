@@ -6,12 +6,17 @@
 # Post-processing only: reads the forecast CSVs (Python or R generated, same
 # layout), no re-estimation.  Applied identically to Germany and Italy.
 #
-# 1. Combinations across the 256 specs: comb_eq (equal weights), comb_trim
+# 1. Combinations across the specs WITH a monthly indicator (252 of 256;
+#    COMB_MACRO_ONLY=1, default): comb_eq (equal weights), comb_trim
 #    (20% trimmed mean), comb_invmse (real-time inverse-MSE, Bates-Granger,
 #    90-day trailing window of RESOLVED errors, min 30 resolved errors).
 # 2. Subperiod evaluation vs ar_dum: full / pre (..2020) / crisis (2021-22) /
-#    post (2023..); RMSE-MAE-asinh ratios, DM-HLN in every period
-#    (minimum sample length max(30, 10*h)).
+#    post (2023..); RMSE-MAE-transformed-scale ratios, DM-HLN (squared and
+#    absolute errors) in every period (minimum sample length max(30, 10*h)),
+#    and the Giacomini-White (2006) conditional test (instruments: constant
+#    and d_{t-h}, built on the FULL origin sequence, period applied after)
+#    on squared and absolute errors, EUR and transformed scale.  The
+#    transformed scale is the run's VST_MODE with each origin's (a, b).
 # 3. Giacomini-Rossi (2010) two-sided fluctuation test (mu = 0.3):
 #    TRAILING windows, each statistic timestamped by the window END
 #    date (instability dates = window endpoints, not centres); HAC
@@ -37,6 +42,10 @@ def _families():
             if f.strip()]
 
 
+# Combinations average ONLY the specifications with at least one monthly
+# indicator (TODO_v4c item 4a); COMB_MACRO_ONLY=0 restores the all-spec
+# average.  Every individual spec in the file is still evaluated.
+COMB_MACRO_ONLY = os.environ.get("COMB_MACRO_ONLY", "1") == "1"
 TRAIL_DAYS   = int(os.environ.get("TRAIL_DAYS", "90"))
 TOP_N_SPECS  = int(os.environ.get("TOP_N_SPECS", "0"))  # 0 = ALL specs
 MIN_RESOLVED = int(os.environ.get("MIN_RESOLVED", "30"))
@@ -189,11 +198,19 @@ def gr_fluctuation(e_bench, e_model, tdates, h, mu=GR_MU):
 
 
 def eval_model(label, family, h, yhat, y, ybench, tdates,
-               yhat_bc=None, ybench_bc=None, variables=""):
+               yhat_bc=None, ybench_bc=None, variables="", a=None, b=None):
+    """a, b: normalised-asinh location / scale of each row's origin window
+    (None = plain asinh).  Rows must be in origin order (GW lag)."""
+    yhat = np.asarray(yhat, float)
+    if a is None:
+        a = np.zeros(len(y))
+    if b is None:
+        b = np.ones(len(y))
     e_m = yhat - y
     e_b = ybench - y
-    ea_m = np.arcsinh(yhat) - np.arcsinh(y)
-    ea_b = np.arcsinh(ybench) - np.arcsinh(y)
+    with np.errstate(invalid="ignore"):
+        ea_m = cu.vst_z(yhat, a, b) - cu.vst_z(y, a, b)   # model's own scale
+        ea_b = cu.vst_z(ybench, a, b) - cu.vst_z(y, a, b)
     has_bc = yhat_bc is not None and ybench_bc is not None
     if has_bc:
         eb_m = np.asarray(yhat_bc, float) - y
@@ -223,6 +240,13 @@ def eval_model(label, family, h, yhat, y, ybench, tdates,
         dm_bc = (cu.dm_hln(eb_m[ok_b], eb_b[ok_b], h)
                  if ok_b.sum() >= n_min_dm
                  else {"stat": np.nan, "pvalue": np.nan})
+        dm_mae = (cu.dm_hln(e_m[ok_l], e_b[ok_l], h, loss="abserr")
+                  if ok_l.sum() >= n_min_dm
+                  else {"stat": np.nan, "pvalue": np.nan})
+        gw_sq = cu.gw_test(e_m, e_b, h, "sqerr", keep=ok_l)
+        gw_ab = cu.gw_test(e_m, e_b, h, "abserr", keep=ok_l)
+        gw_sqa = cu.gw_test(ea_m, ea_b, h, "sqerr", keep=ok_a)
+        gw_aba = cu.gw_test(ea_m, ea_b, h, "abserr", keep=ok_a)
         rows.append({
             "family": family, "model": label, "variables": variables,
             "h": h, "period": pn,
@@ -239,8 +263,18 @@ def eval_model(label, family, h, yhat, y, ybench, tdates,
             "rmse_bc_ratio": (rmse_(eb_m[ok_b]) / rmse_(eb_b[ok_b])
                               if ok_b.any() else np.nan),
             "dm_stat": dm_lvl["stat"], "dm_pval": dm_lvl["pvalue"],
+            "dm_mae_stat": dm_mae["stat"], "dm_mae_pval": dm_mae["pvalue"],
             "dm_stat_asinh": dm_as["stat"], "dm_pval_asinh": dm_as["pvalue"],
             "dm_bc_stat": dm_bc["stat"], "dm_bc_pval": dm_bc["pvalue"],
+            "gw_stat": gw_sq["stat"], "gw_pval": gw_sq["pvalue"],
+            "gw_dbar": gw_sq["dbar"],
+            "gw_mae_stat": gw_ab["stat"], "gw_mae_pval": gw_ab["pvalue"],
+            "gw_mae_dbar": gw_ab["dbar"],
+            "gw_stat_asinh": gw_sqa["stat"], "gw_pval_asinh": gw_sqa["pvalue"],
+            "gw_dbar_asinh": gw_sqa["dbar"],
+            "gw_mae_stat_asinh": gw_aba["stat"],
+            "gw_mae_pval_asinh": gw_aba["pvalue"],
+            "gw_mae_dbar_asinh": gw_aba["dbar"],
         })
     return rows
 
@@ -257,6 +291,11 @@ def run_country(country):
             print(f"  missing {ar_fp} - skipped")
             continue
         ar = pd.read_csv(ar_fp, parse_dates=["origin_date", "target_date"])
+        # consecutive origins (GW lag) and (a, b) of each origin window
+        ar = ar.sort_values("origin_date", kind="stable").reset_index(drop=True)
+        vp = cu.load_vst_params(cu.FORECAST_DIR, cc, ar["origin_date"])
+        ar["vst_a"] = vp["a"]
+        ar["vst_b"] = vp["b"]
 
         # AR variants vs ar_dum
         y = ar["y_actual"].to_numpy(float)
@@ -266,7 +305,7 @@ def run_country(country):
                     if "ar_dum__bc" in ar.columns else None)
         for mcol in [c for c in ar.columns
                      if c not in ("origin_date", "target_date",
-                                  "y_actual", BENCH_COL)
+                                  "y_actual", BENCH_COL, "vst_a", "vst_b")
                      and not c.endswith("__bc")]:
             ym = ar[mcol].to_numpy(float)
             mdesc = AR_DESC.get(mcol, mcol)
@@ -274,7 +313,9 @@ def run_country(country):
                    if f"{mcol}__bc" in ar.columns else None)
             sum_rows += eval_model(mcol, "AR", h, ym, y, yb, td,
                                    yhat_bc=mbc, ybench_bc=bench_bc,
-                                   variables=mdesc)
+                                   variables=mdesc,
+                                   a=ar["vst_a"].to_numpy(float),
+                                   b=ar["vst_b"].to_numpy(float))
             gr = gr_fluctuation(yb - y, ym - y, td, h)
             if gr:
                 gr_rows.append({"family": "AR", "model": mcol,
@@ -292,16 +333,34 @@ def run_country(country):
                           if f"{c}__bc" in ar.columns]
             ar_cols = list(dict.fromkeys(
                 ["origin_date", "target_date", "y_actual", BENCH_COL]
-                + ar_pool + ar_bc_cols))
+                + ar_pool + ar_bc_cols + ["vst_a", "vst_b"]))
             mg = ar[ar_cols] \
                 .merge(fc.drop(columns=["y_actual"]),
                        on=["origin_date", "target_date"]) \
-                .sort_values("origin_date")
+                .sort_values("origin_date", kind="stable") \
+                .reset_index(drop=True)
             specs = [c for c in mg.columns if c.startswith("spec_")
                      and not c.endswith("__bc")]  # exclude bias-corrected twins
             if not specs:
                 continue
-            F = mg[specs].to_numpy(float)
+            # members of the combinations: the specs with a monthly
+            # indicator (every individual spec is still evaluated below)
+            comb_specs = specs
+            dict_fp = os.path.join(
+                cu.FORECAST_DIR, f"{fam}_spec_dictionary_{cc}.csv")
+            if COMB_MACRO_ONLY and os.path.exists(dict_fp):
+                dct = pd.read_csv(dict_fp, keep_default_na=False)
+                macro_ids = set(dct.loc[dct["lf_vars"].astype(str) != "",
+                                        "spec_id"])
+                comb_specs = [s_ for s_ in specs if s_ in macro_ids]
+                if h == cu.HORIZONS[0]:
+                    print(f"  {fam}: combinations over the {len(comb_specs)} "
+                          f"specs with a monthly indicator (of {len(specs)} "
+                          "in the file)")
+            if not comb_specs:
+                continue
+            F_all = mg[specs].to_numpy(float)       # individual evaluations
+            F = mg[comb_specs].to_numpy(float)      # combination members
             y2 = mg["y_actual"].to_numpy(float)
             yb2 = mg[BENCH_COL].to_numpy(float)
             td2 = mg["target_date"].to_numpy()
@@ -321,11 +380,11 @@ def run_country(country):
             # shows which specs de facto drive the family combination.
             w1_rows += [{"family": fam, "h": h, "spec": sname,
                          "avg_weight": aw}
-                        for sname, aw in zip(specs,
+                        for sname, aw in zip(comb_specs,
                                              np.nanmean(W1, axis=0))]
             # Bias-corrected combinations: same weights (from ordinary
             # errors), applied to the members' __bc forecasts.
-            spec_bc_cols = [f"{sp}__bc" for sp in specs]
+            spec_bc_cols = [f"{sp}__bc" for sp in comb_specs]
             have_spec_bc = all(c in mg.columns for c in spec_bc_cols)
             if have_spec_bc:
                 Fbc = mg[spec_bc_cols].to_numpy(float)
@@ -381,8 +440,6 @@ def run_country(country):
             # best full-sample specs, "_expost"-labelled because the ranking
             # uses the whole evaluation sample (look-ahead; disclose).
             # Spec composition lookup for the `variables` column.
-            dict_fp = os.path.join(
-                cu.FORECAST_DIR, f"{fam}_spec_dictionary_{cc}.csv")
             spec_desc = {sp: "" for sp in specs}
             if os.path.exists(dict_fp):
                 dd = pd.read_csv(dict_fp).fillna("")
@@ -391,7 +448,7 @@ def run_country(country):
                     lf = r.lf_vars if str(r.lf_vars) else "none"
                     spec_desc[r.spec_id] = f"HF: {hf} + LF: {lf}"
 
-            full_rmse = {s: rmse_(F[:, j] - y2)
+            full_rmse = {s: rmse_(F_all[:, j] - y2)
                          for j, s in enumerate(specs)}
             ranked = sorted(full_rmse, key=full_rmse.get)
             all_mode = TOP_N_SPECS <= 0 or TOP_N_SPECS >= len(specs)
@@ -400,7 +457,7 @@ def run_country(country):
             models, models_bc, desc = {}, {}, {}
             for sp in sel_specs:
                 lbl = sp if all_mode else f"{sp}_expost"
-                models[lbl] = F[:, specs.index(sp)]
+                models[lbl] = F_all[:, specs.index(sp)]
                 bc_col = f"{sp}__bc"
                 models_bc[lbl] = (mg[bc_col].to_numpy(float)
                                   if bc_col in mg.columns else None)
@@ -420,7 +477,9 @@ def run_country(country):
                 sum_rows += eval_model(lbl, fam, h, ym, y2, yb2, td2,
                                        yhat_bc=models_bc.get(lbl),
                                        ybench_bc=bench_bc2,
-                                       variables=desc.get(lbl, ""))
+                                       variables=desc.get(lbl, ""),
+                                       a=mg["vst_a"].to_numpy(float),
+                                       b=mg["vst_b"].to_numpy(float))
                 gr = gr_fluctuation(yb2 - y2, ym - y2, td2, h)
                 if gr:
                     gr_rows.append({"family": fam, "model": lbl,

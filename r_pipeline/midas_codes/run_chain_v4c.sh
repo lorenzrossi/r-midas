@@ -19,8 +19,10 @@ PS="/Users/lorenz/Documents/Claude/Projects/Forecasting electricity prices/table
 export N_CORES=${N_CORES:-9}
 T0=$(date +%s)
 step()   { echo; echo "[$(date '+%F %T')] === $* ==="; }
+# V2_SCRIPT_DIR must point at the run folder: run_all.R and the stage scripts
+# are symlinks, and v2_paths.R would otherwise resolve them to midas_codes/.
 runall() { local d="$1" lg="$2"; shift 2
-           ( cd "$MC/$d" && env "$@" Rscript run_all.R > "$lg" 2>&1 ); local rc=$?
+           ( cd "$MC/$d" && env V2_SCRIPT_DIR="$MC/$d" "$@" Rscript run_all.R > "$lg" 2>&1 ); local rc=$?
            echo "  [$(date '+%H:%M')] $d ($lg): exit $rc"; grep -E "stage '.*' (done|FAILED)|pipeline done" "$MC/$d/$lg" | sed 's/^/    /'; }
 py()     { local lg="log_$(echo "$*" | tr ' ' '_').txt"; echo "-- python3 $*"; ( cd "$PS" && python3 "$@" > "$lg" 2>&1 ); echo "   exit $? ($lg)"; tail -2 "$PS/$lg" | sed 's/^/    /'; }
 
