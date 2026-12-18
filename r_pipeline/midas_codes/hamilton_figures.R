@@ -67,7 +67,10 @@ one_panel <- function(cc, vars, cyc_ind, right_lab, main) {
   R <- sapply(vars, function(v) if (cyc_ind) 100 * hamilton_cycle(log(df[[v]])) else df[[v]])
   keep <- is.finite(df$cycle); df <- df[keep, ]; R <- R[keep, , drop = FALSE]
   xl <- range(df$month)
-  par(mar = c(3.2, 4.5, 2.4, 4.8))
+  leg_lab <- c("electricity price, Hamilton cycle (left axis)", paste0(unname(LAB[vars]), " (right axis)"))
+  leg_nc <- min(2L, length(leg_lab))
+  # bottom outer margin holds the legend, outside the plotting region
+  par(mar = c(3.2, 4.5, 2.4, 4.8), oma = c(1.2 * ceiling(length(leg_lab) / leg_nc) + 0.4, 0, 0, 0))
   plot(df$month, df$cycle, type = "n", xlab = "", ylab = "electricity price cycle (100 x log deviation)", main = main,
        cex.main = 0.95, xaxt = "n", xlim = xl)
   usr <- par("usr"); for (i in seq_len(nrow(REC))) rect(as.numeric(REC$start[i]), usr[3], as.numeric(REC$end[i]), usr[4], col = "grey88", border = NA)
@@ -79,11 +82,12 @@ one_panel <- function(cc, vars, cyc_ind, right_lab, main) {
   plot(df$month, R[, 1], type = "n", axes = FALSE, xlab = "", ylab = "", ylim = rr, xlim = xl)
   for (j in seq_along(vars)) lines(df$month, R[, j], col = COLS[j], lwd = 1.4)
   axis(4); mtext(right_lab, side = 4, line = 3, cex = 0.85)
-  legend("bottomleft", c("electricity price, Hamilton cycle (left axis)", unname(LAB[vars])), col = c("black", COLS[seq_along(vars)]),
-         lwd = 1.6, bty = "n", cex = 0.75, bg = "white")
+  op <- par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE); plot.new()
+  legend("bottom", leg_lab, col = c("black", COLS[seq_along(vars)]), lwd = 1.6, bty = "n", cex = 0.8, ncol = leg_nc, xpd = NA)
+  par(op)
   invisible(list(first = min(df$month), last = max(df$month), n = nrow(df)))
 }
-figure <- function(name, code, w = 9, h = 4.2) {
+figure <- function(name, code, w = 9, h = 4.6) {
   pdf(file.path(OUT, paste0(name, ".pdf")), width = w, height = h); r <- code(); dev.off()
   png(file.path(OUT, paste0(name, ".png")), width = w * 150, height = h * 150, res = 150); code(); dev.off()
   cat(sprintf("%s: %s -- %s (%d months)\n", name, format(r$first, "%b %Y"), format(r$last, "%b %Y"), r$n)); r

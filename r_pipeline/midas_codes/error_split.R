@@ -165,6 +165,91 @@ select_models <- function(cc, dir) {
   do.call(rbind, sel)
 }
 
+# ---- plots ---------------------------------------------------------------------
+# Drawn from the split tables only, so SPLIT_PLOT_ONLY=1 can redraw them from results_split/*.csv
+# without the forecast files. Legends sit outside the plotting regions: one horizontal legend
+# above each bar panel (its components differ), one shared legend under the rolling panels.
+plot_split <- function(cc, Pd, Dd, RL) {
+  show <- c("AR benchmark", "AR + gas", "best ARX", "best R_MIDAS", "best R_MIDAS_L7")
+  short <- c("AR(7)", "AR + gas", "ARX", "R-MIDAS", "R-MIDAS-L7"); names(short) <- show
+  cols <- c("black", "grey40", "#1b9e77", "#d95f02", "#7570b3"); names(cols) <- show
+  CN <- if (cc == "de") "Germany" else "Italy"
+  # every figure as PNG (results_split/) and PDF (results_split/ and, when it exists, the paper's img/)
+  fig <- function(name, w, h, code) {
+    for (dev in c("png", "pdf")) {
+      if (dev == "png") png(file.path(OUT, paste0(name, ".png")), width = w * 130, height = h * 130, res = 130)
+      else pdf(file.path(OUT, paste0(name, ".pdf")), width = w, height = h)
+      code(); dev.off()
+    }
+    if (dir.exists(PAPER_IMG)) file.copy(file.path(OUT, paste0(name, ".pdf")), file.path(PAPER_IMG, paste0(name, ".pdf")), overwrite = TRUE)
+  }
+  grouped <- function(mat, sh, colv, ylab, main, ref, legend_lab) {
+    # mat: rows = components, columns = model x period (period fastest); stacked, negatives below zero
+    mat[is.na(mat)] <- 0; pos <- pmax(mat, 0); neg <- pmin(mat, 0)
+    yl <- range(c(colSums(pos), colSums(neg), 0, ref)); yl[2] <- yl[2] + 0.12 * diff(yl)
+    sp <- rep(c(0.8, rep(0.15, 3)), length(sh))
+    bp <- barplot(pos, col = colv, names.arg = rep(names(PERIODS), length(sh)), las = 2, cex.names = 0.7, space = sp,
+                  ylim = yl, ylab = ylab, main = main, cex.main = 0.95)
+    barplot(neg, col = colv, add = TRUE, axes = FALSE, names.arg = rep("", ncol(neg)), space = sp)
+    abline(h = ref, lty = 2, col = "grey40"); abline(h = 0)
+    mids <- sapply(split(bp, rep(seq_along(sh), each = 4)), mean)
+    text(mids, yl[2] - 0.04 * diff(yl), short[sh], cex = 0.7, font = 2)
+    # legend in the top margin, between the title and the plotting region
+    usr <- par("usr")
+    legend(mean(usr[1:2]), usr[4], legend_lab, fill = colv, bty = "n", cex = 0.75, horiz = TRUE,
+           xjust = 0.5, yjust = 0, xpd = NA)
+  }
+  # one legend shared by all panels, centred in the bottom outer margin (par(oma) reserves it)
+  shared_legend <- function(lab, col, lwd) {
+    op <- par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE); on.exit(par(op))
+    plot.new(); legend("bottom", lab, col = col, lwd = lwd, bty = "n", cex = 0.85, horiz = TRUE, xpd = NA)
+  }
+  bars <- function(h, ver) {
+    g <- Pd[Pd$h == h & Pd$scale == "eur" & Pd$model %in% show, ]
+    g$model <- factor(g$model, show); g$period <- factor(g$period, names(PERIODS))
+    mat <- rbind(bias2 = as.vector(t(tapply(g$bias2_share, list(g$model, g$period), mean))),
+                 var = as.vector(t(tapply(g$var_share, list(g$model, g$period), mean))))
+    grouped(mat, show, c("#fc8d62", "#8da0cb"), "share of the benchmark MSE",
+            sprintf("%s, h = %d: MSE = squared bias + variance (EUR), benchmark MSE = 1", CN, h), 1,
+            c("squared bias", "variance"))
+    d <- Dd[Dd$h == h & Dd$sd == ver & Dd$model %in% show, ]
+    sh <- show[show %in% d$model]; d$model <- factor(d$model, sh); d$period <- factor(d$period, names(PERIODS))
+    mat2 <- rbind(sharpness = as.vector(t(tapply(d$sharpness, list(d$model, d$period), mean))),
+                  location = as.vector(t(tapply(d$location, list(d$model, d$period), mean))),
+                  dispersion = as.vector(t(tapply(d$dispersion, list(d$model, d$period), mean))))
+    grouped(mat2, sh, c("#66c2a5", "#fc8d62", "#8da0cb"), "log-score difference vs benchmark",
+            sprintf("%s, h = %d: log-score gain = sharpness + location + dispersion (%s sd)", CN, h,
+                    if (ver == "recal") "rescaled" else "nominal"), 0,
+            c("sharpness", "location", "dispersion"))
+  }
+  for (ver in c("recal", "nominal"))
+    fig(sprintf("split_bars%s_%s", if (ver == "recal") "" else "_nominal", cc), 12.5, 8.5, function() {
+      par(mfrow = c(2, 2), mar = c(4.5, 4.5, 4, 1)); for (h in c(7L, 28L)) bars(h, ver) })
+  shade <- function() { usr <- par("usr")
+    rect(as.numeric(as.Date("2021-01-01")), usr[3], as.numeric(as.Date("2022-12-31")), usr[4], col = "#fde0dd", border = NA) }
+  rplot <- function(col, ylab, main, ref = NULL, mods = show) {
+    sub <- RL[RL$model %in% mods, ]; rng <- range(c(sub[[col]], ref), na.rm = TRUE)
+    plot(as.Date(sub$target_date), sub[[col]], type = "n", ylim = rng, xlab = "target date", ylab = ylab, main = main, cex.main = 0.95)
+    shade(); if (!is.null(ref)) abline(h = ref, col = "grey50", lty = 2)
+    for (nm in mods) { g <- RL[RL$model == nm, ]; lines(as.Date(g$target_date), g[[col]], col = cols[[nm]], lwd = if (nm == "AR benchmark") 2 else 1.3) }
+  }
+  fig(sprintf("split_rolling_%s_h28", cc), 12.5, 8.5, function() {
+    par(mfrow = c(2, 2), mar = c(4, 4.5, 3, 1), oma = c(2, 0, 0, 0))
+    rplot("bias_eur", "rolling 365-day mean error (EUR/MWh)", sprintf("%s, h = 28: bias, EUR", CN), 0)
+    rplot("sd_eur", "rolling 365-day error sd (EUR/MWh)", sprintf("%s, h = 28: error sd, EUR", CN))
+    rplot("bias_tr", "rolling 365-day mean error, transformed scale", sprintf("%s, h = 28: bias, transformed scale", CN), 0)
+    rplot("sd_tr", "rolling 365-day error sd, transformed scale", sprintf("%s, h = 28: error sd, transformed scale", CN))
+    shared_legend(short[show], cols[show], 2) })
+  dm <- show[show != "comb_eq R_MIDAS_L7"]
+  fig(sprintf("split_rolling_density_%s_h28", cc), 12.5, 5, function() {
+    par(mfrow = c(1, 3), mar = c(4, 4.5, 3, 1), oma = c(2, 0, 0, 0))
+    rplot("mean_log_sd", "rolling 365-day mean of log rescaled sd", sprintf("%s, h = 28: sharpness (rescaled sd)", CN), NULL, dm)
+    rplot("mean_z", "rolling 365-day mean of z", sprintf("%s, h = 28: location", CN), 0, dm)
+    rplot("var_z", "rolling 365-day variance of z", sprintf("%s, h = 28: dispersion", CN), 1, dm)
+    shared_legend(short[dm], cols[dm], 2) })
+  invisible(NULL)
+}
+
 run_country <- function(cc) {
   r <- RUNS[RUNS$cc == cc, ]; dir <- r$dir; VST_MODE <<- r$mode
   cat(sprintf("\n=== Error split — %s (%s, VST_MODE = %s) ===\n", toupper(cc), basename(dir), VST_MODE))
@@ -342,77 +427,13 @@ run_country <- function(cc) {
     if (nrow(g)) cat(sprintf("    h=%02d %-22s %+.4f = %+.4f %+.4f %+.4f   var z %.3f (bench %.3f)\n", h, nm, g$d_logS, g$sharpness, g$location, g$dispersion, g$var_z, g$var_z_bench))
   }
 
-  # ---- plots ---------------------------------------------------------------------
-  show <- c("AR benchmark", "AR + gas", "best ARX", "best R_MIDAS", "best R_MIDAS_L7")
-  short <- c("AR(7)", "AR + gas", "ARX", "R-MIDAS", "R-MIDAS-L7"); names(short) <- show
-  cols <- c("black", "grey40", "#1b9e77", "#d95f02", "#7570b3"); names(cols) <- show
-  CN <- if (cc == "de") "Germany" else "Italy"
-  # every figure as PNG (results_split/) and PDF (results_split/ and, when it exists, the paper's img/)
-  fig <- function(name, w, h, code) {
-    for (dev in c("png", "pdf")) {
-      if (dev == "png") png(file.path(OUT, paste0(name, ".png")), width = w * 130, height = h * 130, res = 130)
-      else pdf(file.path(OUT, paste0(name, ".pdf")), width = w, height = h)
-      code(); dev.off()
-    }
-    if (dir.exists(PAPER_IMG)) file.copy(file.path(OUT, paste0(name, ".pdf")), file.path(PAPER_IMG, paste0(name, ".pdf")), overwrite = TRUE)
-  }
-  grouped <- function(mat, sh, colv, ylab, main, ref, legend_lab, legend_pos) {
-    # mat: rows = components, columns = model x period (period fastest); stacked, negatives below zero
-    mat[is.na(mat)] <- 0; pos <- pmax(mat, 0); neg <- pmin(mat, 0)
-    yl <- range(c(colSums(pos), colSums(neg), 0, ref)); yl[2] <- yl[2] + 0.30 * diff(yl)
-    sp <- rep(c(0.8, rep(0.15, 3)), length(sh))
-    bp <- barplot(pos, col = colv, names.arg = rep(names(PERIODS), length(sh)), las = 2, cex.names = 0.7, space = sp,
-                  ylim = yl, ylab = ylab, main = main, cex.main = 0.95)
-    barplot(neg, col = colv, add = TRUE, axes = FALSE, names.arg = rep("", ncol(neg)), space = sp)
-    abline(h = ref, lty = 2, col = "grey40"); abline(h = 0)
-    mids <- sapply(split(bp, rep(seq_along(sh), each = 4)), mean)
-    text(mids, yl[2] - 0.14 * diff(yl), short[sh], cex = 0.7, font = 2)
-    legend(legend_pos, legend_lab, fill = colv, bty = "n", cex = 0.75, horiz = TRUE)
-  }
-  bars <- function(h, ver) {
-    g <- Pd[Pd$h == h & Pd$scale == "eur" & Pd$model %in% show, ]
-    g$model <- factor(g$model, show); g$period <- factor(g$period, names(PERIODS))
-    mat <- rbind(bias2 = as.vector(t(tapply(g$bias2_share, list(g$model, g$period), mean))),
-                 var = as.vector(t(tapply(g$var_share, list(g$model, g$period), mean))))
-    grouped(mat, show, c("#fc8d62", "#8da0cb"), "share of the benchmark MSE",
-            sprintf("%s, h = %d: MSE = squared bias + variance (EUR), benchmark MSE = 1", CN, h), 1,
-            c("squared bias", "variance"), "top")
-    d <- Dd[Dd$h == h & Dd$sd == ver & Dd$model %in% show, ]
-    sh <- show[show %in% d$model]; d$model <- factor(d$model, sh); d$period <- factor(d$period, names(PERIODS))
-    mat2 <- rbind(sharpness = as.vector(t(tapply(d$sharpness, list(d$model, d$period), mean))),
-                  location = as.vector(t(tapply(d$location, list(d$model, d$period), mean))),
-                  dispersion = as.vector(t(tapply(d$dispersion, list(d$model, d$period), mean))))
-    grouped(mat2, sh, c("#66c2a5", "#fc8d62", "#8da0cb"), "log-score difference vs benchmark",
-            sprintf("%s, h = %d: log-score gain = sharpness + location + dispersion (%s sd)", CN, h,
-                    if (ver == "recal") "rescaled" else "nominal"), 0,
-            c("sharpness", "location", "dispersion"), "top")
-  }
-  for (ver in c("recal", "nominal"))
-    fig(sprintf("split_bars%s_%s", if (ver == "recal") "" else "_nominal", cc), 12.5, 8.5, function() {
-      par(mfrow = c(2, 2), mar = c(4.5, 4.5, 3, 1)); for (h in c(7L, 28L)) bars(h, ver) })
-  shade <- function() { usr <- par("usr")
-    rect(as.numeric(as.Date("2021-01-01")), usr[3], as.numeric(as.Date("2022-12-31")), usr[4], col = "#fde0dd", border = NA) }
-  rplot <- function(col, ylab, main, ref = NULL, mods = show) {
-    sub <- RL[RL$model %in% mods, ]; rng <- range(c(sub[[col]], ref), na.rm = TRUE)
-    plot(as.Date(sub$target_date), sub[[col]], type = "n", ylim = rng, xlab = "target date", ylab = ylab, main = main, cex.main = 0.95)
-    shade(); if (!is.null(ref)) abline(h = ref, col = "grey50", lty = 2)
-    for (nm in mods) { g <- RL[RL$model == nm, ]; lines(as.Date(g$target_date), g[[col]], col = cols[[nm]], lwd = if (nm == "AR benchmark") 2 else 1.3) }
-  }
-  fig(sprintf("split_rolling_%s_h28", cc), 12.5, 8.5, function() {
-    par(mfrow = c(2, 2), mar = c(4, 4.5, 3, 1))
-    rplot("bias_eur", "rolling 365-day mean error (EUR/MWh)", sprintf("%s, h = 28: bias, EUR", CN), 0)
-    legend("topleft", short[show], col = cols, lwd = 2, bty = "n", cex = 0.75)
-    rplot("sd_eur", "rolling 365-day error sd (EUR/MWh)", sprintf("%s, h = 28: error sd, EUR", CN))
-    rplot("bias_tr", "rolling 365-day mean error, transformed scale", sprintf("%s, h = 28: bias, transformed scale", CN), 0)
-    rplot("sd_tr", "rolling 365-day error sd, transformed scale", sprintf("%s, h = 28: error sd, transformed scale", CN)) })
-  dm <- show[show != "comb_eq R_MIDAS_L7"]
-  fig(sprintf("split_rolling_density_%s_h28", cc), 12.5, 4.6, function() {
-    par(mfrow = c(1, 3), mar = c(4, 4.5, 3, 1))
-    rplot("mean_log_sd", "rolling 365-day mean of log rescaled sd", sprintf("%s, h = 28: sharpness (rescaled sd)", CN), NULL, dm)
-    legend("topleft", short[dm], col = cols[dm], lwd = 2, bty = "n", cex = 0.75)
-    rplot("mean_z", "rolling 365-day mean of z", sprintf("%s, h = 28: location", CN), 0, dm)
-    rplot("var_z", "rolling 365-day variance of z", sprintf("%s, h = 28: dispersion", CN), 1, dm) })
+  plot_split(cc, Pd, Dd, RL)
   invisible(NULL)
 }
-for (cc in CCS) run_country(cc)
+# SPLIT_PLOT_ONLY=1: redraw the figures from results_split/split_{point,density,rolling}_*.csv
+if (Sys.getenv("SPLIT_PLOT_ONLY", "0") == "1") {
+  for (cc in CCS) plot_split(cc, read.csv(file.path(OUT, sprintf("split_point_%s.csv", cc)), stringsAsFactors = FALSE),
+                             read.csv(file.path(OUT, sprintf("split_density_%s.csv", cc)), stringsAsFactors = FALSE),
+                             read.csv(file.path(OUT, sprintf("split_rolling_%s_h28.csv", cc)), stringsAsFactors = FALSE))
+} else for (cc in CCS) run_country(cc)
 cat("\nError split done:", OUT, "\n")
