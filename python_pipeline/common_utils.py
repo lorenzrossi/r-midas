@@ -8,15 +8,27 @@
 # the same iterated multi-step forecasting conventions (option c.1).
 #
 # Transformations (Weron 2014 style):
-#   elec_price   : asinh     gas/brent : log
-#   IPI series   : dlog      PMI/IFO/ISTAT : full-sample z-score (ddof=1)
+#   elec_price   : variance-stabilising transform selected by VST_MODE
+#                  (v4 default: normalised asinh inside each rolling window,
+#                  asinh((P - a)/b), a = median, b = MAD of the window;
+#                  Uniejewski-Weron-Ziel 2018), see section 1b
+#   gas/brent    : log
+#   IPI series   : dlog      PMI/IFO/ISTAT/IESI : full-sample z-score (ddof=1)
 #
 # Env knobs honoured (same names as the R pipeline):
 #   WINDOW_DAYS      rolling window length in days     (default 3650)
 #   N_CORES          worker processes                  (default cpu-1)
-#   SPEC_LIMIT       truncate the 256-spec grid        (default 256)
+#   SPEC_LIMIT       truncate the spec grid            (default 256)
+#   SPEC_REQUIRE_LF  1 = only the 252 specs with a monthly indicator (default 1)
 #   RMIDAS_DISCOUNT  discounted WLS lambda             (default 1 = off)
+#   VST_MODE         normalized | asinh (alias raw) | log | level
+#   LF_IT_SURVEY     iesi_it (default) | istat_bci_it
+#   RESULT_SUBDIR    output folder of the evaluation stages (default results)
 #   COUNTRY_NAME     Germany | Italy | ALL
+#   V2_DATA_DIR      input folder (default r_pipeline/midas_codes/data_v4)
+#   PY_RUN_DIR       python-only: folder that receives forecasts/ and
+#                    results/ (default: this folder), the counterpart of the
+#                    R run folders estimation_v4*/
 #   ORIGIN_LIMIT     python-only: use only the first N rolling origins
 #                    (quick tests / validation against the R outputs)
 # =============================================================================
@@ -36,14 +48,19 @@ def default_data_dir():
     env = os.environ.get("V2_DATA_DIR", "")
     if env and os.path.isdir(env):
         return env
+    # v4: data_v4 (real weekends, IESI for Italy), the folder the R run
+    # folders estimation_v4*/ link to as data/
     cand = os.path.normpath(os.path.join(
-        PIPE_DIR, "..", "r_pipeline", "midas_codes", "data"))
+        PIPE_DIR, "..", "r_pipeline", "midas_codes", "data_v4"))
     return cand
 
 
-FORECAST_DIR = os.path.join(PIPE_DIR, "forecasts")
-RESULT_DIR   = os.path.join(PIPE_DIR, "results")
-COEF_DIR     = os.path.join(RESULT_DIR, "coefficients")
+RUN_DIR      = os.environ.get("PY_RUN_DIR", "") or PIPE_DIR
+FORECAST_DIR = os.path.join(RUN_DIR, "forecasts")
+# Evaluation stages write into RESULT_SUBDIR (default "results"), as in R;
+# the rolling coefficients always go to results/coefficients.
+RESULT_DIR   = os.path.join(RUN_DIR, os.environ.get("RESULT_SUBDIR", "results"))
+COEF_DIR     = os.path.join(RUN_DIR, "results", "coefficients")
 for _d in (FORECAST_DIR, RESULT_DIR, COEF_DIR):
     os.makedirs(_d, exist_ok=True)
 
@@ -73,13 +90,21 @@ PUB_LAG_SURVEY = 1
 HF_CANDIDATES    = ["gas", "brent"]
 LF_CANDIDATES_DE = ["pmi_mfg_de", "pmi_serv_de", "ifo_bci_de",
                     "Consumer_Goods", "Manufacturing", "Energy"]
-LF_CANDIDATES_IT = ["pmi_mfg_it", "pmi_serv_it", "istat_bci_it",
+# Italian survey indicator (v4): the ISTAT economic sentiment indicator
+# (iesi_it, composite) by default; LF_IT_SURVEY=istat_bci_it switches back to
+# the manufacturing confidence climate (robustness run / v3 data).
+LF_IT_SURVEY = os.environ.get("LF_IT_SURVEY", "iesi_it")
+if LF_IT_SURVEY not in ("iesi_it", "istat_bci_it"):
+    LF_IT_SURVEY = "iesi_it"
+LF_CANDIDATES_IT = ["pmi_mfg_it", "pmi_serv_it", LF_IT_SURVEY,
                     "Consumer_Goods", "Manufacturing", "Energy"]
+# Publication-lag class of every monthly indicator (legacy calendar-lag mode
+# of make_daily_lf and the survey / IPI distinction) = LF_PUB_LAG in R.
 LF_PUB = {
     "pmi_mfg_de": PUB_LAG_SURVEY, "pmi_serv_de": PUB_LAG_SURVEY,
     "ifo_bci_de": PUB_LAG_SURVEY,
     "pmi_mfg_it": PUB_LAG_SURVEY, "pmi_serv_it": PUB_LAG_SURVEY,
-    "istat_bci_it": PUB_LAG_SURVEY,
+    "istat_bci_it": PUB_LAG_SURVEY, "iesi_it": PUB_LAG_SURVEY,
     "Consumer_Goods": PUB_LAG_IPI, "Manufacturing": PUB_LAG_IPI,
     "Energy": PUB_LAG_IPI,
 }
@@ -119,6 +144,286 @@ def spec_limit():
     return 256
 
 
+def spec_require_lf():
+    """SPEC_REQUIRE_LF=1 (default, TODO_v4c item 0): estimate only the specs
+    with at least one monthly indicator (252 of 256); ids are not renumbered."""
+    try:
+        return int(os.environ.get("SPEC_REQUIRE_LF", "1"))
+    except ValueError:
+        return 1
+
+
+def eval_countries():
+    """Countries evaluated by the post-estimation stages (follows
+    COUNTRY_NAME, so an Italy-only folder does not look for German files)."""
+    c = os.environ.get("COUNTRY_NAME", "ALL")
+    return {"Germany": ["de"], "Italy": ["it"]}.get(c, ["de", "it"])
+
+
+# -----------------------------------------------------------------------------
+# 1b. VARIANCE-STABILISING TRANSFORM z = g(P)  (= section 1b of common_utils.R)
+#     Every model is linear and Gaussian on the z scale; VST_MODE selects g:
+#       normalized  asinh((P - a)/b), a = median, b = MAD of the rolling
+#                   window (Uniejewski-Weron-Ziel 2018; v4 default, no
+#                   look-ahead: (a, b) use data up to the origin only)
+#       asinh       asinh(P)        (v3 transform; alias "raw")
+#       log         log(P)          (positive prices only)
+#       level       P               (no transform, no retransformation bias)
+#     Median forecast = g^-1(mu); mean forecast ("__bc") uses the h-step
+#     variance s2 on the z scale: E[a + b sinh z] = a + b sinh(mu) e^{s2/2},
+#     E[e^z] = e^{mu + s2/2}, level: mu.  (a, b) are 0, 1 outside normalized.
+# -----------------------------------------------------------------------------
+def _read_vst_mode():
+    m = os.environ.get("VST_MODE", "normalized").lower()
+    if m == "raw":
+        m = "asinh"                                # backward-compatible alias
+    if m not in ("normalized", "asinh", "log", "level"):
+        raise ValueError(f"VST_MODE must be normalized|asinh|log|level, got {m}")
+    return m
+
+
+VST_MODE = _read_vst_mode()
+
+
+def set_vst_mode(mode):
+    """Switch the transform inside one process (error_split: one per country)."""
+    global VST_MODE
+    VST_MODE = "asinh" if mode == "raw" else mode
+
+
+def _mad(x):
+    """R stats::mad: 1.4826 * median(|x - median(x)|), NA removed."""
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        return np.nan
+    return 1.4826 * np.median(np.abs(x - np.median(x)))
+
+
+def vst_params(P):
+    if VST_MODE != "normalized":
+        return {"a": 0.0, "b": 1.0}                # (a, b) only used by normalized
+    P = np.asarray(P, float)
+    a = float(np.nanmedian(P))
+    b = _mad(P)                                    # already scaled by 1.4826
+    if not np.isfinite(b) or b <= 0:
+        b = float(np.nanstd(P, ddof=1))
+    if not np.isfinite(b) or b <= 0:
+        b = 1.0
+    return {"a": a, "b": b}
+
+
+def vst(P, p):
+    P = np.asarray(P, float)
+    if VST_MODE == "normalized":
+        return np.arcsinh((P - p["a"]) / p["b"])
+    if VST_MODE == "asinh":
+        return np.arcsinh(P)
+    if VST_MODE == "log":
+        if np.any(P[np.isfinite(P)] <= 0):
+            raise ValueError("VST_MODE=log needs strictly positive prices")
+        return np.log(P)
+    return P.copy()
+
+
+def vst_inv(z, p, s2=0.0):
+    """g^-1 with the mean correction e^{s2/2}; p["a"], p["b"] may be arrays
+    aligned with z (one pair per origin).  s2 = 0 gives the median."""
+    z = np.asarray(z, float)
+    s2 = np.asarray(s2, float)
+    if VST_MODE == "normalized":
+        return np.asarray(p["a"]) + np.asarray(p["b"]) * np.sinh(z) * np.exp(s2 / 2)
+    if VST_MODE == "asinh":
+        return np.sinh(z) * np.exp(s2 / 2)
+    if VST_MODE == "log":
+        return np.exp(z + s2 / 2)
+    return z + 0 * s2
+
+
+def _col(v, z):
+    """(a, b) per origin recycled down the rows of a matrix z (R recycling)."""
+    v = np.asarray(v, float)
+    if z.ndim == 2 and v.ndim == 1 and v.size == z.shape[0]:
+        return v[:, None]
+    return v
+
+
+def vst_inv0(z, a, b):
+    """Inverse WITHOUT mean correction, vectorised over matrices."""
+    z = np.asarray(z, float)
+    if VST_MODE == "normalized":
+        return _col(a, z) + _col(b, z) * np.sinh(z)
+    if VST_MODE == "asinh":
+        return np.sinh(z)
+    if VST_MODE == "log":
+        return np.exp(z)
+    return z
+
+
+def vst_logjac(u, a, b):
+    """log g'(u): Jacobian of the density on the price scale (log score)."""
+    u = np.asarray(u, float)
+    if VST_MODE == "normalized":
+        return -0.5 * np.log((u - a) ** 2 + np.asarray(b, float) ** 2)
+    if VST_MODE == "asinh":
+        return -0.5 * np.log(u ** 2 + 1)
+    if VST_MODE == "log":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(u > 0, -np.log(np.where(u > 0, u, 1.0)), -np.inf)
+    return 0 * u
+
+
+def vst_z(u, a, b):
+    """z of a price, vectorised with per-origin (a, b)."""
+    u = np.asarray(u, float)
+    if VST_MODE == "normalized":
+        return np.arcsinh((u - a) / b)
+    if VST_MODE == "asinh":
+        return np.arcsinh(u)
+    if VST_MODE == "log":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(u > 0, np.log(np.maximum(u, 1e-12)), -np.inf)
+    return u
+
+
+# -----------------------------------------------------------------------------
+# 1c. EXACT CRPS of the price-scale predictive distribution, z ~ N(mu, s2)
+#     on the g scale.  Closed forms for level (Gaussian) and log (lognormal,
+#     Baran-Lerch 2015); quantile representation (Laio-Tamea 2007)
+#       CRPS = 2 int_0^1 (1{y < Q(tau)} - tau)(Q(tau) - y) dtau
+#     with a K-point midpoint rule for normalized / asinh (no closed form).
+# -----------------------------------------------------------------------------
+def crps_norm(y, mu, s):
+    from scipy.stats import norm
+    z = (y - mu) / s
+    return s * (z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))
+
+
+def crps_lnorm(y, mu, s):                          # y > 0
+    from scipy.stats import norm
+    w = (np.log(y) - mu) / s
+    return (y * (2 * norm.cdf(w) - 1)
+            - 2 * np.exp(mu + s ** 2 / 2) * (norm.cdf(w - s) + norm.cdf(s / np.sqrt(2)) - 1))
+
+
+def _crps_k():
+    try:
+        k = int(os.environ.get("CRPS_K", "1000"))
+    except ValueError:
+        k = 1000
+    return k if k >= 50 else 1000
+
+
+CRPS_K = _crps_k()
+CRPS_TAU = (np.arange(1, CRPS_K + 1) - 0.5) / CRPS_K       # midpoint rule
+
+
+def _crps_zq():
+    from scipy.stats import norm
+    return norm.ppf(CRPS_TAU)
+
+
+CRPS_ZQ = _crps_zq()
+
+
+def crps_quantile(y, mu, s, a, b, chunk=500):
+    y, mu, s = (np.atleast_1d(np.asarray(v, float)) for v in (y, mu, s))
+    n = len(y)
+    a = np.broadcast_to(np.asarray(a, float), (n,))
+    b = np.broadcast_to(np.asarray(b, float), (n,))
+    out = np.empty(n)
+    for st in range(0, n, chunk):                  # chunks keep memory at chunk x K
+        i = slice(st, min(n, st + chunk))
+        Q = vst_inv0(mu[i][:, None] + s[i][:, None] * CRPS_ZQ[None, :], a[i], b[i])
+        I = (Q > y[i][:, None]).astype(float)      # y < Q(tau)
+        out[i] = 2 * np.mean((I - CRPS_TAU[None, :]) * (Q - y[i][:, None]), axis=1)
+    return out
+
+
+def crps_exact(y, mu, s, a, b):
+    if VST_MODE == "level":
+        return crps_norm(y, mu, s)
+    if VST_MODE == "log":
+        return crps_lnorm(y, mu, s)
+    return crps_quantile(y, mu, s, a, b)           # normalized / asinh
+
+
+def logscore_price(y, point, s, a, b):
+    """Gaussian log predictive density of price y (median forecast point,
+    sd s on the z scale), the same formula as density_eval."""
+    from scipy.stats import norm
+    z = (vst_z(y, a, b) - vst_z(point, a, b)) / s
+    return norm.logpdf(z) - np.log(s) + vst_logjac(y, a, b)
+
+
+def recal_sigma(point, sigma, a, b, y, od, td, R=365, Rmin=180):
+    """Real-time rescaling of the h-step predictive sd (TODO_v4c, item 1).
+    At origin t, c2_t = sum u_tau^2 / sum sigma_tau^2 over the last R origins
+    tau whose target tau+h is <= t (resolved errors only), sigma~_t = c_t
+    sigma_t; u_tau = g(P_{tau+h}) - mu_tau with the (a, b) of origin tau.
+    NaN with fewer than Rmin resolved errors.  Rows must be ordered by origin
+    date.  Returns (sigma~, c)."""
+    point, sigma, y = (np.asarray(v, float) for v in (point, sigma, y))
+    mu = vst_z(point, a, b)
+    with np.errstate(invalid="ignore"):
+        u = vst_z(y, a, b) - mu                    # h-step error, transformed scale
+    ok = np.isfinite(u) & np.isfinite(sigma) & (sigma > 0)
+    e2 = np.where(ok, u ** 2, 0.0)
+    s2 = np.where(ok, sigma ** 2, 0.0)
+    n1 = ok.astype(float)
+    ce = np.concatenate([[0.0], np.cumsum(e2)])
+    cs = np.concatenate([[0.0], np.cumsum(s2)])
+    cn = np.concatenate([[0.0], np.cumsum(n1)])
+    od_n = pd.to_datetime(pd.Series(od)).to_numpy("datetime64[D]").astype("int64")
+    td_n = pd.to_datetime(pd.Series(td)).to_numpy("datetime64[D]").astype("int64")
+    j = np.searchsorted(td_n, od_n, side="right")  # = R findInterval(od, td)
+    i0 = np.maximum(0, j - R)                      # window = rows (i0+1):j
+    n = cn[j] - cn[i0]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        c2 = (ce[j] - ce[i0]) / (cs[j] - cs[i0])
+        cc = np.sqrt(c2)
+    cc[(n < Rmin) | ~np.isfinite(cc)] = np.nan
+    out = sigma * cc
+    out[~np.isfinite(out)] = np.nan
+    return out, cc
+
+
+def vst_params_by_origin(P, origins, window=None):
+    """(a, b) of every rolling window ending at the given (0-based) origins."""
+    if window is None:
+        window = WINDOW_DAYS
+    P = np.asarray(P, float)
+    a = np.empty(len(origins))
+    b = np.empty(len(origins))
+    for i, o in enumerate(origins):
+        p = vst_params(P[o - window + 1:o + 1])
+        a[i], b[i] = p["a"], p["b"]
+    return {"a": a, "b": b}
+
+
+def write_vst_params(dates, origins, VP, cc):
+    pd.DataFrame({"origin_date": dates.iloc[origins].dt.strftime("%Y-%m-%d").to_numpy(),
+                  "a": VP["a"], "b": VP["b"]}).to_csv(
+        os.path.join(FORECAST_DIR, f"vst_params_{cc}.csv"), index=False)
+
+
+def load_vst_params(forecast_dir, cc, origin_dates):
+    """(a, b) aligned with the given origin dates (a = 0, b = 1 when the
+    file is absent, i.e. raw asinh)."""
+    fp = os.path.join(forecast_dir, f"vst_params_{cc}.csv")
+    n = len(origin_dates)
+    if not os.path.exists(fp):
+        return {"a": np.zeros(n), "b": np.ones(n)}
+    vp = pd.read_csv(fp)
+    key = pd.to_datetime(vp["origin_date"]).dt.strftime("%Y-%m-%d")
+    idx = pd.Index(key)
+    q = pd.to_datetime(pd.Series(origin_dates)).dt.strftime("%Y-%m-%d")
+    i = idx.get_indexer(q)
+    a = np.where(i >= 0, vp["a"].to_numpy(float)[i], np.nan)
+    b = np.where(i >= 0, vp["b"].to_numpy(float)[i], np.nan)
+    return {"a": a, "b": b}
+
+
 # -----------------------------------------------------------------------------
 # 2. DATA LOADING + TRANSFORMATION  (= load_country_data in R)
 # -----------------------------------------------------------------------------
@@ -150,12 +455,21 @@ def load_country_data(country, data_dir=None):
             raise KeyError(f"Missing monthly column: {col}")
         x = np.log(monthly[col].to_numpy(float))
         monthly[col] = np.concatenate([[0.0], np.diff(x)])
-    survey_cols = (["pmi_mfg_de", "pmi_serv_de", "ifo_bci_de"]
-                   if country == "Germany"
-                   else ["pmi_mfg_it", "pmi_serv_it", "istat_bci_it"])
-    for col in survey_cols:
+    # z-score every survey column present (v4 Italy files carry both the
+    # manufacturing climate istat_bci_it and the composite iesi_it; v3 files
+    # only the former).  The candidate actually used is LF_CANDIDATES_IT.
+    if country == "Germany":
+        survey_cols = ["pmi_mfg_de", "pmi_serv_de", "ifo_bci_de"]
+        required = survey_cols
+    else:
+        survey_cols = [c for c in ("pmi_mfg_it", "pmi_serv_it", "istat_bci_it",
+                                   "iesi_it") if c in monthly.columns]
+        required = ["pmi_mfg_it", "pmi_serv_it", LF_IT_SURVEY]
+    for col in required:
         if col not in monthly.columns:
-            raise KeyError(f"Missing monthly column: {col}")
+            raise KeyError(f"Missing monthly column: {col} (set "
+                           "LF_IT_SURVEY=istat_bci_it for pre-v4 Italian files)")
+    for col in survey_cols:
         x = monthly[col].to_numpy(float)
         monthly[col] = (x - np.nanmean(x)) / np.nanstd(x, ddof=1)  # R scale()
     monthly["ref_month"] = monthly["date"].dt.to_period("M").dt.to_timestamp()
@@ -206,6 +520,9 @@ def usual_lf_release_date(ref_month, lf_col):
     if lf_col == "istat_bci_it":
         day = env_int("LF_ISTAT_BCI_DAY", 27)
         return _roll_weekend_forward(ref + pd.to_timedelta(day - 1, unit="D"))
+    if lf_col == "iesi_it":                # ISTAT sentiment: same release as the BCI
+        day = env_int("LF_IESI_DAY", 27)
+        return _roll_weekend_forward(ref + pd.to_timedelta(day - 1, unit="D"))
     if lf_col in ("Consumer_Goods", "Manufacturing", "Energy"):
         delay = env_int("LF_IPI_DELAY_DAYS", 45)
         return _roll_weekend_forward(month_end + pd.to_timedelta(delay, unit="D"))
@@ -251,6 +568,8 @@ def make_daily_lf(daily_dates, monthly_df, lf_col, pub_lag, locf=False):
     if rel.empty:
         return np.full(len(daily_dates), np.nan)
 
+    # Availability convention: a value released on day t is usable for
+    # forecasts produced ON day t (backward asof = release_date <= date).
     left = pd.DataFrame({"date": pd.to_datetime(daily_dates),
                          "row_id": np.arange(len(daily_dates))})
     joined = pd.merge_asof(left.sort_values("date"),
@@ -403,6 +722,93 @@ def dm_hln(e1, e2, h, loss="sqerr"):
     return {"stat": stat, "pvalue": pval, "T": T, "dbar": dbar}
 
 
+def dm_hln_loss(l1, l2, h):
+    """Same HLN-corrected DM test on an ARBITRARY pair of per-period loss
+    series (negative log scores, CRPS, ...): d_t = l1_t - l2_t, so a NEGATIVE
+    statistic means model 1 has the lower loss (= dm_hln_loss in R)."""
+    from scipy import stats as st
+    l1 = np.asarray(l1, float)
+    l2 = np.asarray(l2, float)
+    ok = np.isfinite(l1) & np.isfinite(l2)
+    d = l1[ok] - l2[ok]
+    T = len(d)
+    if T < 2:
+        return {"stat": np.nan, "pvalue": np.nan, "T": T, "dbar": np.nan}
+    dbar = d.mean()
+    g0 = ((d - dbar) ** 2).mean()
+    acov = 0.0
+    if h > 1:
+        for k in range(1, h):
+            if k >= T:
+                break
+            acov += 2 * np.sum((d[k:] - dbar) * (d[:T - k] - dbar)) / T
+    v = (g0 + acov) / T
+    if not np.isfinite(v) or v <= 0:
+        return {"stat": np.nan, "pvalue": np.nan, "T": T, "dbar": dbar}
+    corr = np.sqrt((T + 1 - 2 * h + h * (h - 1) / T) / T)
+    stat = dbar / np.sqrt(v) * corr
+    return {"stat": stat, "pvalue": 2 * st.t.sf(abs(stat), df=T - 1),
+            "T": T, "dbar": dbar}
+
+
+# -----------------------------------------------------------------------------
+# 6b. GIACOMINI-WHITE (2006) CONDITIONAL PREDICTIVE-ABILITY TEST
+# -----------------------------------------------------------------------------
+# Valid with a fixed-length rolling window and nested models.  Instruments:
+# the constant and d_{t-h} (only the loss differential of the forecast made
+# h days earlier has been realised at origin t).  l1 / l2 must be ordered by
+# CONSECUTIVE daily origins over the FULL sequence; `keep` selects the rows
+# of a subperiod AFTER the lag is built.  d = l1 - l2: negative dbar ->
+# model 1 more accurate.  Statistic T m' Omega^-1 m ~ chi2(2) under H0
+# (Newey-West, Bartlett weights, truncation h-1).
+def gw_test_loss(l1, l2, h, keep=None):
+    from scipy import stats as st
+    d = np.asarray(l1, float) - np.asarray(l2, float)
+    n = len(d)
+    dl = np.concatenate([np.full(min(h, n), np.nan), d[:max(n - h, 0)]])
+    Z = np.column_stack([np.ones(n), dl])
+    ok = np.isfinite(d) & np.isfinite(dl)
+    if keep is not None:
+        ok &= np.asarray(keep, bool)
+    d = d[ok]
+    Z = Z[ok]
+    T, q = len(d), Z.shape[1]
+    if T < 50:
+        return {"stat": np.nan, "pvalue": np.nan, "T": T, "dbar": np.nan}
+    Zd = Z * d[:, None]
+    m = Zd.mean(axis=0)
+    Om = Zd.T @ Zd / T
+    if h > 1:
+        for l in range(1, h):                     # Bartlett, truncation h-1: PSD
+            if l >= T:
+                break
+            G = Zd[l:].T @ Zd[:T - l] / T
+            Om = Om + (1 - l / h) * (G + G.T)
+    try:
+        stat = float(T * m @ np.linalg.solve(Om, m))
+    except np.linalg.LinAlgError:
+        stat = np.nan
+    pval = st.chi2.sf(stat, q) if np.isfinite(stat) else np.nan
+    return {"stat": stat, "pvalue": pval, "T": T, "dbar": float(d.mean())}
+
+
+def gw_test(e1, e2, h, loss="sqerr", keep=None):
+    e1 = np.asarray(e1, float)
+    e2 = np.asarray(e2, float)
+    if loss == "sqerr":
+        return gw_test_loss(e1 ** 2, e2 ** 2, h, keep)
+    return gw_test_loss(np.abs(e1), np.abs(e2), h, keep)
+
+
+def cssed(e_bench, e_model):
+    """Cumulative sum of squared-error differences (Welch-Goyal 2008):
+    rising = model beating the reference."""
+    e_bench = np.asarray(e_bench, float)
+    e_model = np.asarray(e_model, float)
+    ok = np.isfinite(e_bench) & np.isfinite(e_model)
+    return np.cumsum(np.where(ok, e_bench ** 2 - e_model ** 2, 0.0))
+
+
 # -----------------------------------------------------------------------------
 # 7. CALENDAR REFRESH AT TARGET ROW  (= refresh_calendar_row in R)
 # -----------------------------------------------------------------------------
@@ -422,6 +828,27 @@ def iterated_error_variance(ar_lags, phi, sigma2, h_max=H_MAX):
                 acc += p * psi[s - L]
         psi[s] = acc
     return sigma2 * np.cumsum(psi**2)      # sigma2_h for h = 1..h_max
+
+
+def ar_min_root_modulus(ar_lags, phi):
+    """Stability diagnostic: minimum modulus of the roots of
+    1 - sum_j phi_j z^j (lag positions ar_lags); > 1 = stationary."""
+    phi = np.asarray(phi, float)
+    if len(phi) != len(ar_lags) or not np.all(np.isfinite(phi)):
+        return np.nan
+    cf = np.zeros(max(ar_lags) + 1)               # increasing power of z
+    cf[0] = 1.0
+    for L, p in zip(ar_lags, phi):
+        cf[L] = -p
+    cf = np.trim_zeros(cf, "b")                   # R polyroot drops zero top terms
+    if len(cf) < 2:
+        return np.nan
+    r = np.roots(cf[::-1])                        # np.roots: decreasing powers
+    return float(np.min(np.abs(r))) if r.size else np.nan
+
+
+def rows_all_finite(M):
+    return np.isfinite(M).all(axis=1)
 
 
 def huber_weights(resid, k_mult=1.345):
@@ -488,8 +915,16 @@ def exp_almon_weights(Q, theta):
     return exp_almon_weights_j(np.arange(1, Q + 1), theta)
 
 
+# Canonical exp-Almon shapes used as deterministic restarts: flat, two
+# U-shapes (log-convex: high lag 1, dip at lags 2-3, weekly revival at lag 7;
+# admissible only when the theta2 upper bound is positive), fast geometric
+# decay, slow decay, single hump, gentle decay.  Shapes outside the active
+# theta box are dropped inside fit_r_midas_fast (as in R), so with
+# theta2 <= 0 the restart set is the pre-relaxation one.
 CANONICAL_SHAPES = np.array([
     [0.0,  0.00],
+    [-3.5, 0.40],
+    [-2.8, 0.32],
     [-1.0, 0.00],
     [-0.2, 0.00],
     [0.5, -0.10],
@@ -577,8 +1012,13 @@ def fit_r_midas_fast(y, Z_list, X_lin, lin_cols,
     bounds = list(zip(lower, upper))
     dim = 2 * K
     n_starts = max(1, int(n_starts))
+    lo_b, up_b = theta_lower_block, theta_upper_block
+    shapes = CANONICAL_SHAPES[(CANONICAL_SHAPES[:, 0] >= lo_b[0]) &
+                              (CANONICAL_SHAPES[:, 0] <= up_b[0]) &
+                              (CANONICAL_SHAPES[:, 1] >= lo_b[1]) &
+                              (CANONICAL_SHAPES[:, 1] <= up_b[1])]
     if deterministic_starts:
-        n_starts = min(n_starts, 1 + len(CANONICAL_SHAPES))
+        n_starts = min(n_starts, 1 + len(shapes))
     starts = []
     if theta_init is not None and len(theta_init) == dim and \
             np.all(np.isfinite(theta_init)):
@@ -587,7 +1027,7 @@ def fit_r_midas_fast(y, Z_list, X_lin, lin_cols,
         starts.append(np.zeros(dim))
     for s in range(1, n_starts):
         if deterministic_starts:
-            starts.append(np.tile(CANONICAL_SHAPES[s - 1], K))
+            starts.append(np.tile(shapes[s - 1], K))
         else:
             starts.append(np.random.uniform(lower, upper))
 
@@ -628,7 +1068,10 @@ def fit_r_midas_fast(y, Z_list, X_lin, lin_cols,
                  for k, nm in enumerate(names)}
     return {"theta": theta_mat, "beta_lin": beta_lin, "delta": delta,
             "sse": float(best.fun), "sigma2": float(np.mean(res_v**2)),
-            "converged": best.status in (0, 1), "n_eff": int(keep.sum()),
+            # converged = optimizer code 0; code 1 (iteration limit) is kept
+            # as an admissible candidate but not reported as converged
+            "converged": best.status == 0, "convergence": int(best.status),
+            "n_eff": int(keep.sum()),
             "n_starts": n_starts}
 
 
@@ -735,5 +1178,20 @@ def write_forecast_csv(path, dates, origins, h, y_actual_level, yhat_cols):
     for cname, vals in yhat_cols.items():
         out[cname] = vals
     out = out[np.isfinite(out["y_actual"].to_numpy(float))]
+    out.to_csv(path, index=False)
+    return len(out)
+
+
+def write_sd_csv(path, dates, origins, h, y_actual_level, sd_cols):
+    """Predictive sd (transformed scale) of the h-step Gaussian density per
+    model: origin_date, target_date, <model>...; same rows as the forecast
+    CSV (rows with a missing actual dropped)."""
+    out = pd.DataFrame({
+        "origin_date": dates.iloc[origins].dt.strftime("%Y-%m-%d").to_numpy(),
+        "target_date": dates.iloc[origins + h].dt.strftime("%Y-%m-%d").to_numpy(),
+    })
+    for cname, vals in sd_cols.items():
+        out[cname] = vals
+    out = out[np.isfinite(y_actual_level[origins + h])]
     out.to_csv(path, index=False)
     return len(out)
